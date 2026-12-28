@@ -314,9 +314,9 @@ func enumWindowsProc(hwnd, lparam uintptr) uintptr {
 	return 1
 }
 func refreshWindowList(notify bool) {
-	old := uintptr(0)
+	var old WindowItem
 	if idx := getComboSelection(hTarget); idx >= 0 && idx < len(windowsList) {
-		old = windowsList[idx].hwnd
+		old = windowsList[idx]
 	}
 	windowsList = windowsList[:0]
 	resetCombo(hTarget)
@@ -324,16 +324,14 @@ func refreshWindowList(notify bool) {
 	selected := -1
 	for i, w := range windowsList {
 		addComboItem(hTarget, fmt.Sprintf("[%d] %s", i+1, w.title))
-		if w.hwnd == old {
+		if w.hwnd == old.hwnd && w.pid == old.pid && w.thread == old.thread {
 			selected = i
 		}
 	}
-	if selected < 0 && len(windowsList) > 0 {
+	if selected < 0 && old.hwnd == 0 && len(windowsList) > 0 {
 		selected = 0
 	}
-	if selected >= 0 {
-		selectCombo(hTarget, selected)
-	}
+	selectCombo(hTarget, selected)
 	updateTargetPreview()
 	if len(windowsList) == 0 {
 		setText(hStatus, "Δεν βρέθηκαν διαθέσιμα παράθυρα.")
@@ -697,6 +695,10 @@ func startSchedule() {
 		showMessage(appTitle, "Δεν έχει επιλεγεί παράθυρο.", MB_OK|MB_ICONWARNING)
 		return
 	}
+	if !targetExists(target) {
+		showMessage(appTitle, "Το επιλεγμένο παράθυρο δεν υπάρχει πλέον. Πάτησε «Ανανέωση» και επίλεξέ το ξανά. Δεν έγινε προγραμματισμός.", MB_OK|MB_ICONWARNING)
+		return
+	}
 	h, okH := comboInt(hHour)
 	m, okM := comboInt(hMinute)
 	if !okH || !okM {
@@ -732,6 +734,10 @@ func startTest() {
 	target, ok := currentTarget()
 	if !ok {
 		showMessage(appTitle, "Επίλεξε πρώτα ένα παράθυρο-στόχο.", MB_OK|MB_ICONWARNING)
+		return
+	}
+	if !targetExists(target) {
+		showMessage(appTitle, "Το επιλεγμένο παράθυρο δεν υπάρχει πλέον. Πάτησε «Ανανέωση» και επίλεξέ το ξανά. Η δοκιμή δεν ξεκίνησε.", MB_OK|MB_ICONWARNING)
 		return
 	}
 	cfg, ok := readRunConfig()
