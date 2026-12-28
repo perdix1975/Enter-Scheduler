@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -144,7 +145,9 @@ type INPUT struct {
 	_pad [8]byte // INPUT is 40 bytes on Windows amd64.
 }
 type WindowItem struct {
-	hwnd  uintptr
+	hwnd uintptr
+	thread uintptr
+	pid uint32
 	title string
 }
 type RunConfig struct {
@@ -176,6 +179,10 @@ var (
 	pEnumWindows              = user32.NewProc("EnumWindows")
 	pIsWindowVisible          = user32.NewProc("IsWindowVisible")
 	pIsWindow                 = user32.NewProc("IsWindow")
+	pIsIconic                 = user32.NewProc("IsIconic")
+	pIsWindowEnabled          = user32.NewProc("IsWindowEnabled")
+	pSendMessageTimeoutW      = user32.NewProc("SendMessageTimeoutW")
+	pGetAsyncKeyState         = user32.NewProc("GetAsyncKeyState")
 	pGetWindowTextLengthW     = user32.NewProc("GetWindowTextLengthW")
 	pGetWindowTextW           = user32.NewProc("GetWindowTextW")
 	pGetWindow                = user32.NewProc("GetWindow")
@@ -300,13 +307,16 @@ func enumWindowsProc(hwnd, lparam uintptr) uintptr {
 	if title == "" {
 		return 1
 	}
-	windowsList = append(windowsList, WindowItem{hwnd: hwnd, title: title})
+	thread, pid := windowIdentity(hwnd)
+	if thread != 0 && pid != 0 {
+		windowsList = append(windowsList, WindowItem{hwnd: hwnd, thread: thread, pid: pid, title: title})
+	}
 	return 1
 }
 func refreshWindowList(notify bool) {
-	old := uintptr(0)
+	var old WindowItem
 	if idx := getComboSelection(hTarget); idx >= 0 && idx < len(windowsList) {
-		old = windowsList[idx].hwnd
+		old = windowsList[idx]
 	}
 	windowsList = windowsList[:0]
 	resetCombo(hTarget)
@@ -314,16 +324,14 @@ func refreshWindowList(notify bool) {
 	selected := -1
 	for i, w := range windowsList {
 		addComboItem(hTarget, fmt.Sprintf("[%d] %s", i+1, w.title))
-		if w.hwnd == old {
+		if w.hwnd == old.hwnd && w.pid == old.pid && w.thread == old.thread {
 			selected = i
 		}
 	}
-	if selected < 0 && len(windowsList) > 0 {
+	if selected < 0 && old.hwnd == 0 && len(windowsList) > 0 {
 		selected = 0
 	}
-	if selected >= 0 {
-		selectCombo(hTarget, selected)
-	}
+	selectCombo(hTarget, selected)
 	updateTargetPreview()
 	if len(windowsList) == 0 {
 		setText(hStatus, "Δεν βρέθηκαν διαθέσιμα παράθυρα.")
@@ -348,33 +356,133 @@ func currentTarget() (WindowItem, bool) {
 }
 func isValidWindow(hwnd uintptr) bool { r, _, _ := pIsWindow.Call(hwnd); return r != 0 }
 
-func activateTarget(hwnd uintptr) bool {
-	if !isValidWindow(hwnd) {
+// Keep the exact HWND and owner identity selected by the user. HWNDs can be
+// reused when a window closes; never type into a replacement window.
+func windowIdentity(hwnd uintptr) (uintptr, uint32) {
+	var pid uint32
+	thread, _, _ := pGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	return thread, pid
+}
+
+func targetExists(target WindowItem) bool {
+	if target.hwnd == 0 || !isValidWindow(target.hwnd) {
 		return false
 	}
-	pShowWindowAsync.Call(hwnd, SW_RESTORE)
-	targetThread, _, _ := pGetWindowThreadProcessId.Call(hwnd, 0)
-	currentThread, _, _ := pGetCurrentThreadId.Call()
-	attached := false
-	if targetThread != 0 && targetThread != currentThread {
-		r, _, _ := pAttachThreadInput.Call(currentThread, targetThread, 1)
-		attached = r != 0
+	thread, pid := windowIdentity(target.hwnd)
+	return thread != 0 && thread == target.thread && pid != 0 && pid == target.pid
+}
+
+func targetForeground(target WindowItem) bool {
+	if !targetExists(target) {
+		return false
 	}
-	pBringWindowToTop.Call(hwnd)
-	pSetForegroundWindow.Call(hwnd)
-	if attached {
-		pAttachThreadInput.Call(currentThread, targetThread, 0)
-	}
-	deadline := time.Now().Add(800 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		fg, _, _ := pGetForegroundWindow.Call()
-		if fg == hwnd {
+	fg, _, _ := pGetForegroundWindow.Call()
+	iconic, _, _ := pIsIconic.Call(target.hwnd)
+	enabled, _, _ := pIsWindowEnabled.Call(target.hwnd)
+	return fg == target.hwnd && iconic == 0 && enabled != 0
+}
+
+func waitForForeground(target WindowItem, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if targetForeground(target) {
 			return true
 		}
-		time.Sleep(25 * time.Millisecond)
-		pSetForegroundWindow.Call(hwnd)
+		if !targetExists(target) || !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Avoid attaching to a blocked GUI thread or while a modifier is held.
+// AttachThreadInput shares input state and resets keyboard state.
+func responsiveWindow(hwnd uintptr) bool {
+	var result uintptr
+	ok, _, _ := pSendMessageTimeoutW.Call(hwnd, 0, 0, 0, 0x0002, 150, uintptr(unsafe.Pointer(&result)))
+	return ok != 0
+}
+
+func modifiersHeld() bool {
+	for _, key := range []uintptr{0x10, 0x11, 0x12, 0x5B, 0x5C} {
+		state, _, _ := pGetAsyncKeyState.Call(key)
+		if state & 0x8000 != 0 {
+			return true
+		}
 	}
 	return false
+}
+
+// First use the normal foreground API. If it is not immediately effective,
+// briefly share input queues with the actual foreground thread (not merely the
+// target thread), as well as the target's GUI thread. All successful attaches
+// are detached before checking the result or emitting any keyboard events.
+// This neither changes the Windows foreground-lock policy nor bypasses UIPI.
+func activateTarget(target WindowItem) bool {
+	if !targetExists(target) {
+		return false
+	}
+	if targetForeground(target) {
+		return true
+	}
+	enabled, _, _ := pIsWindowEnabled.Call(target.hwnd)
+	if enabled == 0 {
+		return false
+	}
+	iconic, _, _ := pIsIconic.Call(target.hwnd)
+	if iconic != 0 {
+		pShowWindowAsync.Call(target.hwnd, SW_RESTORE)
+		deadline := time.Now().Add(750 * time.Millisecond)
+		for time.Now().Before(deadline) && targetExists(target) {
+			iconic, _, _ = pIsIconic.Call(target.hwnd)
+			if iconic == 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if iconic != 0 || !targetExists(target) {
+			return false
+		}
+	}
+	pSetForegroundWindow.Call(target.hwnd)
+	if waitForForeground(target, 250 * time.Millisecond) {
+		return true
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if !targetExists(target) || modifiersHeld() || !responsiveWindow(target.hwnd) {
+			return false
+		}
+		fg, _, _ := pGetForegroundWindow.Call()
+		fgThread, _ := windowIdentity(fg)
+		if fg != 0 && fg != target.hwnd && !responsiveWindow(fg) {
+			return false
+		}
+		currentThread, _, _ := pGetCurrentThreadId.Call()
+		func() {
+			attached := make([]uintptr, 0, 2)
+			defer func() {
+				for i := len(attached)-1; i >= 0; i-- {
+					pAttachThreadInput.Call(currentThread, attached[i], 0)
+				}
+			}()
+			for _, thread := range []uintptr{fgThread, target.thread} {
+				if thread == 0 || thread == currentThread || (len(attached) > 0 && attached[0] == thread) {
+					continue
+				}
+				if ok, _, _ := pAttachThreadInput.Call(currentThread, thread, 1); ok != 0 {
+					attached = append(attached, thread)
+				}
+			}
+			if targetExists(target) {
+				pBringWindowToTop.Call(target.hwnd)
+				pSetForegroundWindow.Call(target.hwnd)
+			}
+		}()
+		if waitForForeground(target, 400 * time.Millisecond) {
+			return true
+		}
+	}
+	return targetForeground(target)
 }
 func sendKeyboardEnter() bool {
 	inputs := [2]INPUT{
@@ -523,13 +631,17 @@ func performTextStep() {
 	if !runActive {
 		return
 	}
-	if !isValidWindow(lockedTarget.hwnd) {
+	if !targetExists(lockedTarget) {
 		failRun("Το επιλεγμένο παράθυρο έχει κλείσει. Η ακολουθία ακυρώθηκε.")
 		return
 	}
 	setText(hStatus, "Ενεργοποίηση στόχου και εισαγωγή κειμένου…")
-	if !activateTarget(lockedTarget.hwnd) {
-		failRun("Τα Windows δεν επέτρεψαν την ενεργοποίηση του επιλεγμένου παραθύρου. Δεν στάλθηκε κείμενο ή Enter. Αν η εφαρμογή-στόχος εκτελείται ως διαχειριστής, εκτέλεσε και το Enter Scheduler ως διαχειριστής.")
+	if !activateTarget(lockedTarget) {
+		failRun("Δεν επιβεβαιώθηκε η ενεργοποίηση του επιλεγμένου παραθύρου. Δεν στάλθηκε κείμενο ή Enter. Βεβαιώσου ότι ο στόχος είναι ανοιχτός και δεν έχει παράθυρο διαλόγου ή κλειδωμένη επιφάνεια εργασίας.")
+		return
+	}
+	if !targetForeground(lockedTarget) || modifiersHeld() {
+		failRun("Ο στόχος έχασε την εστίαση ή υπάρχει πατημένο πλήκτρο τροποποίησης. Δεν στάλθηκε κείμενο ή Enter.")
 		return
 	}
 	if runConfig.text != "" && !sendUnicodeText(runConfig.text) {
@@ -546,13 +658,17 @@ func performEnterStep() {
 	if !runActive {
 		return
 	}
-	if !isValidWindow(lockedTarget.hwnd) {
+	if !targetExists(lockedTarget) {
 		failRun("Το επιλεγμένο παράθυρο έχει κλείσει. Το Enter δεν στάλθηκε.")
 		return
 	}
 	setText(hStatus, "Επαλήθευση στόχου και αποστολή Enter…")
-	if !activateTarget(lockedTarget.hwnd) {
+	if !activateTarget(lockedTarget) {
 		failRun("Το σωστό παράθυρο δεν μπόρεσε να ενεργοποιηθεί πριν από το Enter. Το Enter δεν στάλθηκε αλλού.")
+		return
+	}
+	if !targetForeground(lockedTarget) || modifiersHeld() {
+		failRun("Ο στόχος έχασε την εστίαση ή υπάρχει πατημένο πλήκτρο τροποποίησης. Το Enter δεν στάλθηκε.")
 		return
 	}
 	if !sendKeyboardEnter() {
@@ -577,6 +693,10 @@ func startSchedule() {
 	target, ok := currentTarget()
 	if !ok {
 		showMessage(appTitle, "Δεν έχει επιλεγεί παράθυρο.", MB_OK|MB_ICONWARNING)
+		return
+	}
+	if !targetExists(target) {
+		showMessage(appTitle, "Το επιλεγμένο παράθυρο δεν υπάρχει πλέον. Πάτησε «Ανανέωση» και επίλεξέ το ξανά. Δεν έγινε προγραμματισμός.", MB_OK|MB_ICONWARNING)
 		return
 	}
 	h, okH := comboInt(hHour)
@@ -616,6 +736,10 @@ func startTest() {
 		showMessage(appTitle, "Επίλεξε πρώτα ένα παράθυρο-στόχο.", MB_OK|MB_ICONWARNING)
 		return
 	}
+	if !targetExists(target) {
+		showMessage(appTitle, "Το επιλεγμένο παράθυρο δεν υπάρχει πλέον. Πάτησε «Ανανέωση» και επίλεξέ το ξανά. Η δοκιμή δεν ξεκίνησε.", MB_OK|MB_ICONWARNING)
+		return
+	}
 	cfg, ok := readRunConfig()
 	if !ok {
 		return
@@ -651,7 +775,7 @@ func updateRunner() {
 	if !runActive {
 		return
 	}
-	if !isValidWindow(lockedTarget.hwnd) {
+	if !targetExists(lockedTarget) {
 		cancelRun(false)
 		showMessage(appTitle, "Το επιλεγμένο παράθυρο δεν υπάρχει πλέον. Πάτησε «Ανανέωση» και επίλεξέ το ξανά.", MB_OK|MB_ICONWARNING)
 		return
@@ -819,6 +943,10 @@ func writeCrashLog(v any) string {
 }
 
 func main() {
+	// Win32 windows and their message pumps belong to one OS thread.
+	// Go goroutines otherwise may migrate after a blocking Win32 call.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	defer func() {
 		if v := recover(); v != nil {
 			path := writeCrashLog(v)
