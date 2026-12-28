@@ -147,5 +147,16 @@ func TestActivationAcrossProcesses(t *testing.T) {
 	if activateTarget(wrong) || targetForeground(wrong) {
 		t.Fatal("mismatched target identity accepted")
 	}
-	t.Log("real HWND foreground verified for two processes, minimized target, and wrong identity refused")
+	postMessage := user32.NewProc("PostMessageW")
+	if ok, _, _ := postMessage.Call(two.hwnd, WM_CLOSE, 0, 0); ok == 0 {
+		t.Fatal("could not close second helper")
+	}
+	deadline = time.Now().Add(2*time.Second)
+	for targetExists(two) && time.Now().Before(deadline) {
+		time.Sleep(20*time.Millisecond)
+	}
+	if targetExists(two) || activateTarget(two) || targetForeground(two) {
+		t.Fatal("closed window was accepted")
+	}
+	t.Log("real HWND foreground verified for two processes, minimized target, wrong identity and closed target refused")
 }
